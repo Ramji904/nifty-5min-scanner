@@ -23,6 +23,10 @@ POLL_SECONDS = 20
 STRIKE_OFFSET_ITM = 250   # ATM - 250 (CE) / ATM + 250 (PE)
 STRIKE_OFFSET_OTM = 750   # ATM + 750 (CE) / ATM - 750 (PE) -> max 42 strikes (1 API batch)
 
+# Post-+20% breakout test thresholds (relative to Trig_20_LTP)
+POST20_TARGET_PCT = 20.0
+POST20_SL_PCT = -10.0
+
 # Illustrative friction assumptions (verify via actual broker contract note)
 BROK_PLUS_GST_RT = 47.20     # Rs 20 buy + Rs 20 sell + 18% GST
 SLIPPAGE_PER_QTY_RT = 1.00   # Rs 0.50/qty entry + Rs 0.50/qty exit (Rs 65/lot)
@@ -42,6 +46,7 @@ SPOT_TOKEN_FALLBACK = "99926000"
 MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 CSV_HEADERS = [
+    # Existing 42 columns
     "Date", "Day", "Session", "Entry_Time", "Days_To_Expiry", "Expiry",
     "Side", "Symbol", "Strike", "Moneyness", "Premium_Bucket",
     "Entry_Spot", "Entry_LTP", "Capital_1Lot",
@@ -52,8 +57,17 @@ CSV_HEADERS = [
     "OI_Diff_Pct_At_20", "Vol_Added_At_20", "IV_Trap_At_20",
     "Rule_10_20_Result", "Rule_10_20_Exit_Min", "Rule_10_20_Gross_PnL", "Rule_10_20_Est_Net_PnL",
     "Rule_5_15_Result", "Rule_5_15_Exit_Min", "Rule_5_15_Gross_PnL", "Rule_5_15_Est_Net_PnL",
-    "End_Reason"
+    "End_Reason",
+    # V2 Safe Additions (18 columns -> Total 60)
+    "Trig_20_LTP", "Post20_MFE_Pct", "Post20_MAE_Pct", "Post20_Time_To_MFE_Min",
+    "Post20_Time_To_MAE_Min", "Post20_End_Chg_Pct", "Post20_First_Move",
+    "Time_To_MFE_Min", "Time_To_MAE_Min", "MFE_MAE_Order",
+    "Chg_5m_Pct", "Chg_10m_Pct", "Chg_15m_Pct",
+    "ATM_Straddle_Entry", "ATM_Straddle_End", "ATM_Straddle_Chg_Pct",
+    "Poll_Count", "Max_Poll_Gap_Sec",
 ]
+
+_printed_keys = set()
 
 def now_ist():
     return datetime.now(IST)
@@ -83,19 +97,40 @@ def estimate_roundtrip_cost(entry_ltp, exit_ltp, qty=LOT_SIZE):
     est_slippage = SLIPPAGE_PER_QTY_RT * qty
     return round(BROK_PLUS_GST_RT + est_statutory + est_slippage, 2)
 
-def login_angel():
-    api = SmartConnect(api_key=API_KEY)
-    totp = pyotp.TOTP(TOTP_KEY).now()
-    res = api.generateSession(CLIENT_ID, PIN, totp)
-    if not res or not res.get("status"):
-        raise RuntimeError(f"SmartAPI login failed: {res}")
-    print(f"[{SESSION}] SmartAPI login OK at {now_ist().strftime('%H:%M:%S')}")
-    return api
+def login_angel(retries=3):
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            api = SmartConnect(api_key=API_KEY)
+            totp = pyotp.TOTP(TOTP_KEY).now()
+            res = api.generateSession(CLIENT_ID, PIN, totp)
+            if res and res.get("status"):
+                print(f"[{SESSION}] SmartAPI login OK at {now_ist().strftime('%H:%M:%S')} (attempt {attempt})")
+                return api
+            last_err = RuntimeError(f"SmartAPI login failed: {res}")
+        except Exception as e:
+            last_err = e
+        print(f"[{SESSION}] Login attempt {attempt}/{retries} failed: {last_err}")
+        if attempt < retries:
+            time.sleep(8)
+    raise last_err
 
-def load_nifty_master(today_date):
-    resp = requests.get(MASTER_URL, timeout=45)
-    resp.raise_for_status()
-    data = resp.json()
+def load_nifty_master(today_date, retries=3):
+    last_err = None
+    data = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(MASTER_URL, timeout=45)
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except Exception as e:
+            last_err = e
+            print(f"[{SESSION}] Master download attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                time.sleep(5)
+    if data is None:
+        raise last_err
 
     spot_token = SPOT_TOKEN_FALLBACK
     options = []
@@ -143,7 +178,13 @@ def fetch_quotes(api, exchange_tokens):
             try:
                 res = api.getMarketData(mode="FULL", exchangeTokens={exch: chunk})
                 if res and res.get("status") and res.get("data"):
-                    for row in res["data"].get("fetched", []):
+                    fetched = res["data"].get("fetched") or []
+                    for row in fetched:
+                        if exch not in _printed_keys:
+                            _printed_keys.add(exch)
+                            print(f"[{SESSION}] SAMPLE_{exch}_KEYS: {list(row.keys())}")
+                            if isinstance(row.get("depth"), dict):
+                                print(f"[{SESSION}] SAMPLE_{exch}_DEPTH_KEYS: {list(row['depth'].keys())}")
                         tok = str(row.get("symbolToken", ""))
                         if not tok:
                             continue
@@ -152,6 +193,8 @@ def fetch_quotes(api, exchange_tokens):
                             "oi": float(row.get("opnInterest", row.get("oi", 0)) or 0.0),
                             "vol": float(row.get("tradeVolume", row.get("volume", 0)) or 0.0),
                         }
+                else:
+                    print(f"[{SESSION}] Quote fetch non-OK ({exch}): {str(res)[:200]}")
             except Exception as e:
                 print(f"[{SESSION}] Quote fetch error ({exch}): {e}")
             time.sleep(1.1)
@@ -176,6 +219,15 @@ def pick_all_in_range(api, spot_token, chain):
     basket = ce_candidates + pe_candidates
     quotes = fetch_quotes(api, {"NFO": [x["token"] for x in basket]})
 
+    atm_ce = next((x for x in ce_candidates if x["strike"] == atm), None)
+    atm_pe = next((x for x in pe_candidates if x["strike"] == atm), None)
+    atm_ce_tok = atm_ce["token"] if atm_ce else ""
+    atm_pe_tok = atm_pe["token"] if atm_pe else ""
+    atm_ce_ltp = quotes[atm_ce_tok]["ltp"] if atm_ce_tok in quotes else 0.0
+    atm_pe_ltp = quotes[atm_pe_tok]["ltp"] if atm_pe_tok in quotes else 0.0
+    atm_sum = round(atm_ce_ltp + atm_pe_ltp, 2) if (atm_ce_ltp > 0 and atm_pe_ltp > 0) else 0.0
+    atm_info = {"ce_tok": atm_ce_tok, "pe_tok": atm_pe_tok, "entry_sum": atm_sum}
+
     ce_list = [
         (quotes[x["token"]]["ltp"], x, quotes[x["token"]])
         for x in ce_candidates
@@ -189,14 +241,14 @@ def pick_all_in_range(api, spot_token, chain):
 
     ce_list.sort(key=lambda t: t[0])
     pe_list.sort(key=lambda t: t[0])
-    return spot_ltp, ce_list, pe_list
+    return spot_ltp, ce_list, pe_list, atm_info
 
 def find_closest_opp(ltp, opp_list):
     if not opp_list:
         return None
     return min(opp_list, key=lambda t: abs(t[0] - ltp))
 
-def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple):
+def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple, atm_info):
     ltp, meta, q = side_tuple
     if opp_tuple is not None:
         opp_ltp, opp_meta, _ = opp_tuple
@@ -204,6 +256,9 @@ def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple):
         opp_token = opp_meta["token"]
     else:
         opp_ltp, opp_symbol, opp_token = 0.0, "", ""
+
+    atm_info = atm_info or {}
+    atm_entry_sum = float(atm_info.get("entry_sum", 0.0))
 
     return {
         "date": entry_dt.strftime("%Y-%m-%d"),
@@ -233,8 +288,27 @@ def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple):
         "last_spot": spot_ltp,
         "max_ltp": ltp,
         "min_ltp": ltp,
+        "mfe_min": 0.0,
+        "mae_min": 0.0,
+        "chg_5m": None,
+        "chg_10m": None,
+        "chg_15m": None,
+        "atm_ce_tok": atm_info.get("ce_tok", ""),
+        "atm_pe_tok": atm_info.get("pe_tok", ""),
+        "atm_entry_sum": atm_entry_sum,
+        "atm_last_sum": atm_entry_sum,
+        "poll_count": 0,
+        "last_poll_dt": entry_dt,
+        "max_poll_gap_sec": 0.0,
         "hit_20": False,
         "at_20": {},
+        "trig_20_ltp": None,
+        "trig_20_dt": None,
+        "post20_max_ltp": None,
+        "post20_min_ltp": None,
+        "post20_mfe_min": 0.0,
+        "post20_mae_min": 0.0,
+        "post20_first_move": "",
         "r10_20": None,
         "r5_15": None,
         "deadline": entry_dt + timedelta(minutes=HOLD_MINUTES),
@@ -246,10 +320,17 @@ def pct_change(cur, base):
 def signed_spot_diff(side, cur_spot, entry_spot):
     return (cur_spot - entry_spot) if side == "CE" else (entry_spot - cur_spot)
 
-def update_trade(tr, cur_dt, spot_ltp, leg_q, opp_q):
+def update_trade(tr, cur_dt, spot_ltp, leg_q, opp_q, atm_ce_q=None, atm_pe_q=None):
     cur_ltp = leg_q["ltp"]
     if cur_ltp <= 0:
         return
+
+    gap_sec = (cur_dt - tr["last_poll_dt"]).total_seconds()
+    if gap_sec > tr["max_poll_gap_sec"]:
+        tr["max_poll_gap_sec"] = gap_sec
+    tr["last_poll_dt"] = cur_dt
+    tr["poll_count"] += 1
+
     tr["last_ltp"] = cur_ltp
     tr["last_oi"] = leg_q["oi"]
     tr["last_vol"] = leg_q["vol"]
@@ -257,21 +338,39 @@ def update_trade(tr, cur_dt, spot_ltp, leg_q, opp_q):
     if opp_q and opp_q["ltp"] > 0:
         tr["last_opp_ltp"] = opp_q["ltp"]
 
+    if atm_ce_q and atm_pe_q and atm_ce_q["ltp"] > 0 and atm_pe_q["ltp"] > 0:
+        tr["atm_last_sum"] = atm_ce_q["ltp"] + atm_pe_q["ltp"]
+
+    mins_elapsed = (cur_dt - tr["entry_dt"]).total_seconds() / 60.0
     if cur_ltp > tr["max_ltp"]:
         tr["max_ltp"] = cur_ltp
+        tr["mfe_min"] = mins_elapsed
     if cur_ltp < tr["min_ltp"]:
         tr["min_ltp"] = cur_ltp
+        tr["mae_min"] = mins_elapsed
 
     chg_pct = pct_change(cur_ltp, tr["entry_ltp"])
+    if tr["chg_5m"] is None and mins_elapsed >= 5.0:
+        tr["chg_5m"] = round(chg_pct, 2)
+    if tr["chg_10m"] is None and mins_elapsed >= 10.0:
+        tr["chg_10m"] = round(chg_pct, 2)
+    if tr["chg_15m"] is None and mins_elapsed >= 15.0:
+        tr["chg_15m"] = round(chg_pct, 2)
+
     opp_chg = pct_change(tr["last_opp_ltp"], tr["opp_entry_ltp"]) if tr["opp_entry_ltp"] > 0 else 0.0
     oi_chg = pct_change(leg_q["oi"], tr["base_oi"])
     vol_add = max(0.0, leg_q["vol"] - tr["base_vol"])
     spot_fav = signed_spot_diff(tr["side"], spot_ltp, tr["entry_spot"])
-    mins_elapsed = (cur_dt - tr["entry_dt"]).total_seconds() / 60.0
 
-    # Capture OI, Volume, Spot & Opposite-leg change on first +20% jump
+    # Capture snapshot & start post-breakout tracking on first +20% jump
     if (not tr["hit_20"]) and chg_pct >= 20.0:
         tr["hit_20"] = True
+        tr["trig_20_ltp"] = cur_ltp
+        tr["trig_20_dt"] = cur_dt
+        tr["post20_max_ltp"] = cur_ltp
+        tr["post20_min_ltp"] = cur_ltp
+        tr["post20_mfe_min"] = 0.0
+        tr["post20_mae_min"] = 0.0
         tr["at_20"] = {
             "min": round(mins_elapsed, 2),
             "spot_diff": round(spot_fav, 2),
@@ -280,6 +379,20 @@ def update_trade(tr, cur_dt, spot_ltp, leg_q, opp_q):
             "vol_add": int(vol_add),
             "iv_trap": ("YES" if opp_chg > 0 else "NO") if tr["opp_entry_ltp"] > 0 else "NA",
         }
+    elif tr["hit_20"] and tr["trig_20_ltp"]:
+        p_chg = pct_change(cur_ltp, tr["trig_20_ltp"])
+        p_mins = (cur_dt - tr["trig_20_dt"]).total_seconds() / 60.0
+        if cur_ltp > tr["post20_max_ltp"]:
+            tr["post20_max_ltp"] = cur_ltp
+            tr["post20_mfe_min"] = p_mins
+        if cur_ltp < tr["post20_min_ltp"]:
+            tr["post20_min_ltp"] = cur_ltp
+            tr["post20_mae_min"] = p_mins
+        if not tr["post20_first_move"]:
+            if p_chg >= POST20_TARGET_PCT:
+                tr["post20_first_move"] = "UP_FIRST"
+            elif p_chg <= POST20_SL_PCT:
+                tr["post20_first_move"] = "DOWN_FIRST"
 
     # Simulated Rule 1: -10% SL vs +20% Target
     if tr["r10_20"] is None:
@@ -313,6 +426,41 @@ def finalize_row(tr, end_reason):
     gross_5 = round((r5[2] - tr["entry_ltp"]) * LOT_SIZE, 2)
     net_5 = round(gross_5 - estimate_roundtrip_cost(tr["entry_ltp"], r5[2]), 2)
     at20 = tr["at_20"]
+
+    went_up = tr["max_ltp"] > tr["entry_ltp"]
+    went_down = tr["min_ltp"] < tr["entry_ltp"]
+    if went_up and not went_down:
+        mfe_mae_order = "MFE_FIRST"
+    elif went_down and not went_up:
+        mfe_mae_order = "MAE_FIRST"
+    elif (not went_up) and (not went_down):
+        mfe_mae_order = "SAME"
+    elif tr["mfe_min"] < tr["mae_min"]:
+        mfe_mae_order = "MFE_FIRST"
+    elif tr["mae_min"] < tr["mfe_min"]:
+        mfe_mae_order = "MAE_FIRST"
+    else:
+        mfe_mae_order = "SAME"
+
+    if tr["hit_20"] and tr["trig_20_ltp"]:
+        trig_20_out = round(tr["trig_20_ltp"], 2)
+        p20_mfe = round(pct_change(tr["post20_max_ltp"], tr["trig_20_ltp"]), 2)
+        p20_mae = round(pct_change(tr["post20_min_ltp"], tr["trig_20_ltp"]), 2)
+        p20_mfe_min = round(tr["post20_mfe_min"], 2)
+        p20_mae_min = round(tr["post20_mae_min"], 2)
+        p20_end = round(pct_change(end_ltp, tr["trig_20_ltp"]), 2)
+        p20_first = tr["post20_first_move"] or "NONE"
+    else:
+        trig_20_out, p20_mfe, p20_mae, p20_mfe_min, p20_mae_min, p20_end, p20_first = (
+            "", "", "", "", "", "", ""
+        )
+
+    if tr["atm_entry_sum"] > 0 and tr["atm_last_sum"] > 0:
+        atm_entry_out = round(tr["atm_entry_sum"], 2)
+        atm_end_out = round(tr["atm_last_sum"], 2)
+        atm_chg_out = round(pct_change(tr["atm_last_sum"], tr["atm_entry_sum"]), 2)
+    else:
+        atm_entry_out, atm_end_out, atm_chg_out = "", "", ""
 
     return {
         "Date": tr["date"],
@@ -357,6 +505,24 @@ def finalize_row(tr, end_reason):
         "Rule_5_15_Gross_PnL": gross_5,
         "Rule_5_15_Est_Net_PnL": net_5,
         "End_Reason": end_reason,
+        "Trig_20_LTP": trig_20_out,
+        "Post20_MFE_Pct": p20_mfe,
+        "Post20_MAE_Pct": p20_mae,
+        "Post20_Time_To_MFE_Min": p20_mfe_min,
+        "Post20_Time_To_MAE_Min": p20_mae_min,
+        "Post20_End_Chg_Pct": p20_end,
+        "Post20_First_Move": p20_first,
+        "Time_To_MFE_Min": round(tr["mfe_min"], 2),
+        "Time_To_MAE_Min": round(tr["mae_min"], 2),
+        "MFE_MAE_Order": mfe_mae_order,
+        "Chg_5m_Pct": tr["chg_5m"] if tr["chg_5m"] is not None else "",
+        "Chg_10m_Pct": tr["chg_10m"] if tr["chg_10m"] is not None else "",
+        "Chg_15m_Pct": tr["chg_15m"] if tr["chg_15m"] is not None else "",
+        "ATM_Straddle_Entry": atm_entry_out,
+        "ATM_Straddle_End": atm_end_out,
+        "ATM_Straddle_Chg_Pct": atm_chg_out,
+        "Poll_Count": tr["poll_count"],
+        "Max_Poll_Gap_Sec": round(tr["max_poll_gap_sec"], 1),
     }
 
 def append_rows_csv(rows):
@@ -396,7 +562,7 @@ def main():
     completed_count = 0
     last_spot = 0.0
 
-    print(f"[{SESSION}] Started (Rs {int(MIN_PREMIUM)}-{int(MAX_PREMIUM)} all strikes). Slots: {len(entry_slots)} | Force exit: {force_exit_dt.strftime('%H:%M')}")
+    print(f"[{SESSION}] Started V2 (60 cols, Rs {int(MIN_PREMIUM)}-{int(MAX_PREMIUM)}). Slots: {len(entry_slots)} | Force exit: {force_exit_dt.strftime('%H:%M')}")
 
     while True:
         cur = now_ist()
@@ -411,16 +577,16 @@ def main():
         if slot_idx < len(entry_slots) and cur >= entry_slots[slot_idx]:
             picked = pick_all_in_range(api, spot_token, chain)
             if picked:
-                spot_ltp, ce_list, pe_list = picked
+                spot_ltp, ce_list, pe_list, atm_info = picked
                 last_spot = spot_ltp
                 added = 0
                 for ce_t in ce_list:
                     opp = find_closest_opp(ce_t[0], pe_list)
-                    active.append(make_trade(cur, nearest_exp, spot_ltp, ce_t, opp))
+                    active.append(make_trade(cur, nearest_exp, spot_ltp, ce_t, opp, atm_info))
                     added += 1
                 for pe_t in pe_list:
                     opp = find_closest_opp(pe_t[0], ce_list)
-                    active.append(make_trade(cur, nearest_exp, spot_ltp, pe_t, opp))
+                    active.append(make_trade(cur, nearest_exp, spot_ltp, pe_t, opp, atm_info))
                     added += 1
                 print(
                     f"[{SESSION}] {cur.strftime('%H:%M:%S')} SLOT | Spot {spot_ltp:.1f} | "
@@ -437,8 +603,13 @@ def main():
                 nfo_tokens.append(tr["token"])
                 if tr["opp_token"]:
                     nfo_tokens.append(tr["opp_token"])
+                if tr["atm_ce_tok"]:
+                    nfo_tokens.append(tr["atm_ce_tok"])
+                if tr["atm_pe_tok"]:
+                    nfo_tokens.append(tr["atm_pe_tok"])
 
             quotes = fetch_quotes(api, {"NSE": [spot_token], "NFO": nfo_tokens})
+            poll_dt = now_ist()
             if spot_token in quotes and quotes[spot_token]["ltp"] > 0:
                 last_spot = quotes[spot_token]["ltp"]
 
@@ -447,10 +618,12 @@ def main():
             for tr in active:
                 leg_q = quotes.get(tr["token"])
                 opp_q = quotes.get(tr["opp_token"]) if tr["opp_token"] else None
+                atm_ce_q = quotes.get(tr["atm_ce_tok"]) if tr["atm_ce_tok"] else None
+                atm_pe_q = quotes.get(tr["atm_pe_tok"]) if tr["atm_pe_tok"] else None
                 if leg_q and last_spot > 0:
-                    update_trade(tr, cur, last_spot, leg_q, opp_q)
+                    update_trade(tr, poll_dt, last_spot, leg_q, opp_q, atm_ce_q, atm_pe_q)
 
-                if cur >= tr["deadline"]:
+                if poll_dt >= tr["deadline"]:
                     finished_rows.append(finalize_row(tr, "HOLD_30M_END"))
                 else:
                     still_active.append(tr)
@@ -470,14 +643,21 @@ def main():
             nfo_tokens.append(tr["token"])
             if tr["opp_token"]:
                 nfo_tokens.append(tr["opp_token"])
+            if tr["atm_ce_tok"]:
+                nfo_tokens.append(tr["atm_ce_tok"])
+            if tr["atm_pe_tok"]:
+                nfo_tokens.append(tr["atm_pe_tok"])
         quotes = fetch_quotes(api, {"NSE": [spot_token], "NFO": nfo_tokens})
+        poll_dt = now_ist()
         if spot_token in quotes and quotes[spot_token]["ltp"] > 0:
             last_spot = quotes[spot_token]["ltp"]
         for tr in active:
             leg_q = quotes.get(tr["token"])
             opp_q = quotes.get(tr["opp_token"]) if tr["opp_token"] else None
+            atm_ce_q = quotes.get(tr["atm_ce_tok"]) if tr["atm_ce_tok"] else None
+            atm_pe_q = quotes.get(tr["atm_pe_tok"]) if tr["atm_pe_tok"] else None
             if leg_q and last_spot > 0:
-                update_trade(tr, now_ist(), last_spot, leg_q, opp_q)
+                update_trade(tr, poll_dt, last_spot, leg_q, opp_q, atm_ce_q, atm_pe_q)
         final_rows = [finalize_row(tr, "SESSION_EXIT") for tr in active]
         append_rows_csv(final_rows)
         completed_count += len(final_rows)
@@ -486,4 +666,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
