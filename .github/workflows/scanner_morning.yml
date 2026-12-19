@@ -1,0 +1,47 @@
+name: 5-Min Scanner Morning
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan-morning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      SCAN_SESSION: MORNING
+      ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+      ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+      ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+      ANGEL_TOTP_KEY: ${{ secrets.ANGEL_TOTP_KEY }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install packages
+        run: pip install smartapi-python pyotp requests logzero websocket-client
+
+      - name: Run morning scanner
+        run: python scanner.py
+
+      - name: Commit morning CSV
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add morning_scan_log.csv || true
+          if ! git diff --staged --quiet; then
+            git commit -m "Update morning 5-min scan log"
+            for i in 1 2 3; do
+              git pull --rebase origin main && git push && break
+              sleep 5
+            done
+          fi
+          
