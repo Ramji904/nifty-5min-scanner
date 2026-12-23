@@ -36,7 +36,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add afternoon_scan_log.csv || true
+          git add afternoon_scan_log_v3.csv || true
           if ! git diff --staged --quiet; then
             git commit -m "Update afternoon 5-min scan log"
             for i in 1 2 3; do
