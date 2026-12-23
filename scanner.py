@@ -14,7 +14,7 @@ PIN = os.environ["ANGEL_PIN"]
 TOTP_KEY = os.environ["ANGEL_TOTP_KEY"]
 
 IST = timezone(timedelta(hours=5, minutes=30))
-LOT_SIZE = 65
+LOT_SIZE = 65  # Confirmed NSE Nifty 50 lot size (Dec 2026 - Feb 2027)
 MIN_PREMIUM = 20.0
 MAX_PREMIUM = 200.0
 ENTRY_INTERVAL_MIN = 5
@@ -27,26 +27,38 @@ STRIKE_OFFSET_OTM = 750   # ATM + 750 (CE) / ATM - 750 (PE) -> max 42 strikes (1
 POST20_TARGET_PCT = 20.0
 POST20_SL_PCT = -10.0
 
-# Illustrative friction assumptions (verify via actual broker contract note)
-BROK_PLUS_GST_RT = 47.20     # Rs 20 buy + Rs 20 sell + 18% GST
-SLIPPAGE_PER_QTY_RT = 1.00   # Rs 0.50/qty entry + Rs 0.50/qty exit (Rs 65/lot)
+# NSE Trading Holidays to skip (YYYY-MM-DD)
+# 2026-12-25 confirmed NSE holiday; 2027-01-26 expected (verify official 2027 NSE circular once released)
+MARKET_HOLIDAYS = {
+    "2026-12-25",  # Christmas
+    "2027-01-26",  # Republic Day (verify official 2027 NSE circular)
+}
+
+# Cost assumptions (updated for Apr 1, 2026 STT & Mar 1, 2026 NSE txn charges; verify via contract note)
+BROKERAGE_RT = 40.00           # Rs 20 buy + Rs 20 sell per executed order
+STT_SELL_RATE = 0.0015         # 0.15% on sell-side options premium (effective Apr 1, 2026)
+EXCH_TXN_RATE = 0.0003553      # ~Rs 3,553/Cr each side (eff. Mar 1, 2026)
+SEBI_FEE_RATE = 0.000001       # Rs 10/Cr turnover
+STAMP_BUY_RATE = 0.00003       # 0.003% buy side
+GST_RATE = 0.18                # 18% on brokerage + exchange txn + SEBI fee
+SLIPPAGE_PER_QTY_RT = 1.00     # Illustrative Rs 0.50/qty entry + Rs 0.50/qty exit (Rs 65/lot)
 
 if SESSION == "MORNING":
     ENTRY_START_HM = (9, 20)
     ENTRY_END_HM = (12, 15)
     FORCE_EXIT_HM = (12, 46)
-    CSV_FILE = "morning_scan_log.csv"
+    CSV_FILE = "morning_scan_log_v3.csv"
 else:
     ENTRY_START_HM = (12, 20)
     ENTRY_END_HM = (14, 55)
     FORCE_EXIT_HM = (15, 25)
-    CSV_FILE = "afternoon_scan_log.csv"
+    CSV_FILE = "afternoon_scan_log_v3.csv"
 
 SPOT_TOKEN_FALLBACK = "99926000"
 MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 CSV_HEADERS = [
-    # Existing 42 columns
+    # Core V2 columns (60)
     "Date", "Day", "Session", "Entry_Time", "Days_To_Expiry", "Expiry",
     "Side", "Symbol", "Strike", "Moneyness", "Premium_Bucket",
     "Entry_Spot", "Entry_LTP", "Capital_1Lot",
@@ -58,13 +70,21 @@ CSV_HEADERS = [
     "Rule_10_20_Result", "Rule_10_20_Exit_Min", "Rule_10_20_Gross_PnL", "Rule_10_20_Est_Net_PnL",
     "Rule_5_15_Result", "Rule_5_15_Exit_Min", "Rule_5_15_Gross_PnL", "Rule_5_15_Est_Net_PnL",
     "End_Reason",
-    # V2 Safe Additions (18 columns -> Total 60)
     "Trig_20_LTP", "Post20_MFE_Pct", "Post20_MAE_Pct", "Post20_Time_To_MFE_Min",
     "Post20_Time_To_MAE_Min", "Post20_End_Chg_Pct", "Post20_First_Move",
     "Time_To_MFE_Min", "Time_To_MAE_Min", "MFE_MAE_Order",
     "Chg_5m_Pct", "Chg_10m_Pct", "Chg_15m_Pct",
     "ATM_Straddle_Entry", "ATM_Straddle_End", "ATM_Straddle_Chg_Pct",
     "Poll_Count", "Max_Poll_Gap_Sec",
+    # V3 Additions (23 columns -> Total 83)
+    "Expiry_Type",
+    "Spot_Day_Open", "Spot_Day_High", "Spot_Day_Low", "Spot_Prev_Close", "Spot_Chg_From_Open_Pct",
+    "Opt_Day_Open", "Opt_Day_High", "Opt_Day_Low", "Opt_Avg_Price", "Opt_Vs_VWAP_Pct",
+    "Entry_Best_Bid", "Entry_Best_Ask", "Entry_Spread_Pct",
+    "Entry_Tot_Buy_Qty", "Entry_Tot_Sell_Qty", "Exit_Spread_Pct",
+    "Spot_Move_Prev_5m_Pts", "Spot_Move_Prev_15m_Pts",
+    "Basket_PCR_OI", "Basket_PCR_Vol",
+    "Trig_20_Chg_Pct", "Rule_10_20_Est_Charges",
 ]
 
 _printed_keys = set()
@@ -74,6 +94,15 @@ def now_ist():
 
 def hm_to_dt(today_date, hm):
     return datetime(today_date.year, today_date.month, today_date.day, hm[0], hm[1], tzinfo=IST)
+
+def safe_float(val, default=0.0):
+    try:
+        return float(val) if val is not None and val != "" else default
+    except (TypeError, ValueError):
+        return default
+
+def fmt_pos(val, digits=2):
+    return round(val, digits) if val and val > 0 else ""
 
 def get_premium_bucket(ltp):
     if ltp < 50:
@@ -90,12 +119,38 @@ def get_moneyness(side, strike, spot_ltp):
         return "ATM"
     return "ITM" if diff > 25 else "OTM"
 
-def estimate_roundtrip_cost(entry_ltp, exit_ltp, qty=LOT_SIZE):
+def calc_trade_charges(entry_ltp, exit_ltp, qty=LOT_SIZE):
+    buy_val = entry_ltp * qty
     sell_val = exit_ltp * qty
-    turnover = (entry_ltp + exit_ltp) * qty
-    est_statutory = sell_val * 0.001 + turnover * 0.0005  # rough estimate; verify via contract note
+    turnover = buy_val + sell_val
+    stt = sell_val * STT_SELL_RATE
+    exch_txn = turnover * EXCH_TXN_RATE
+    sebi_fee = turnover * SEBI_FEE_RATE
+    stamp_duty = buy_val * STAMP_BUY_RATE
+    gst = GST_RATE * (BROKERAGE_RT + exch_txn + sebi_fee)
+    return round(BROKERAGE_RT + stt + exch_txn + sebi_fee + stamp_duty + gst, 2)
+
+def estimate_roundtrip_cost(entry_ltp, exit_ltp, qty=LOT_SIZE):
+    charges = calc_trade_charges(entry_ltp, exit_ltp, qty)
     est_slippage = SLIPPAGE_PER_QTY_RT * qty
-    return round(BROK_PLUS_GST_RT + est_statutory + est_slippage, 2)
+    return round(charges + est_slippage, 2)
+
+def extract_top_depth(row, side_key):
+    depth = row.get("depth")
+    if not isinstance(depth, dict):
+        return 0.0
+    levels = depth.get(side_key)
+    if not isinstance(levels, list) or not levels:
+        return 0.0
+    top = levels[0]
+    if not isinstance(top, dict):
+        return 0.0
+    return safe_float(top.get("price"), 0.0)
+
+def calc_spread_pct(bid, ask, ltp):
+    if bid > 0 and ask > 0 and ask >= bid and ltp > 0:
+        return round(((ask - bid) / ltp) * 100.0, 2)
+    return ""
 
 def login_angel(retries=3):
     last_err = None
@@ -164,47 +219,65 @@ def load_nifty_master(today_date, retries=3):
     if not options:
         raise RuntimeError("No upcoming NIFTY options found in instrument master.")
 
-    nearest_exp = min(x["expiry"] for x in options)
+    all_exp_dates = sorted({x["expiry"] for x in options})
+    nearest_exp = all_exp_dates[0]
+    same_month_exps = [d for d in all_exp_dates if d.year == nearest_exp.year and d.month == nearest_exp.month]
+    expiry_type = "MONTHLY" if nearest_exp == max(same_month_exps) else "WEEKLY"
     chain = [x for x in options if x["expiry"] == nearest_exp]
-    print(f"[{SESSION}] Loaded {len(chain)} strikes for expiry {nearest_exp}")
-    return spot_token, nearest_exp, chain
+    print(f"[{SESSION}] Loaded {len(chain)} strikes for expiry {nearest_exp} ({expiry_type})")
+    return spot_token, nearest_exp, expiry_type, chain
 
-def fetch_quotes(api, exchange_tokens):
+def fetch_quotes(api, exchange_tokens, retries=2):
     result = {}
     for exch, tokens in exchange_tokens.items():
         unique_tokens = list(dict.fromkeys([str(t) for t in tokens if t]))
         for i in range(0, len(unique_tokens), 45):
             chunk = unique_tokens[i:i + 45]
-            try:
-                res = api.getMarketData(mode="FULL", exchangeTokens={exch: chunk})
-                if res and res.get("status") and res.get("data"):
-                    fetched = res["data"].get("fetched") or []
-                    for row in fetched:
-                        if exch not in _printed_keys:
-                            _printed_keys.add(exch)
-                            print(f"[{SESSION}] SAMPLE_{exch}_KEYS: {list(row.keys())}")
-                            if isinstance(row.get("depth"), dict):
-                                print(f"[{SESSION}] SAMPLE_{exch}_DEPTH_KEYS: {list(row['depth'].keys())}")
-                        tok = str(row.get("symbolToken", ""))
-                        if not tok:
-                            continue
-                        result[tok] = {
-                            "ltp": float(row.get("ltp") or 0.0),
-                            "oi": float(row.get("opnInterest", row.get("oi", 0)) or 0.0),
-                            "vol": float(row.get("tradeVolume", row.get("volume", 0)) or 0.0),
-                        }
-                else:
-                    print(f"[{SESSION}] Quote fetch non-OK ({exch}): {str(res)[:200]}")
-            except Exception as e:
-                print(f"[{SESSION}] Quote fetch error ({exch}): {e}")
+            for attempt in range(1, retries + 1):
+                try:
+                    res = api.getMarketData(mode="FULL", exchangeTokens={exch: chunk})
+                    if res and res.get("status") and res.get("data"):
+                        fetched = res["data"].get("fetched") or []
+                        for row in fetched:
+                            if exch not in _printed_keys:
+                                _printed_keys.add(exch)
+                                print(f"[{SESSION}] SAMPLE_{exch}_KEYS: {list(row.keys())}")
+                                depth = row.get("depth")
+                                if isinstance(depth, dict) and depth.get("buy"):
+                                    print(f"[{SESSION}] SAMPLE_{exch}_DEPTH_BUY0: {depth['buy'][0]}")
+                            tok = str(row.get("symbolToken", ""))
+                            if not tok:
+                                continue
+                            result[tok] = {
+                                "ltp": safe_float(row.get("ltp"), 0.0),
+                                "oi": safe_float(row.get("opnInterest", row.get("oi", 0)), 0.0),
+                                "vol": safe_float(row.get("tradeVolume", row.get("volume", 0)), 0.0),
+                                "open": safe_float(row.get("open"), 0.0),
+                                "high": safe_float(row.get("high"), 0.0),
+                                "low": safe_float(row.get("low"), 0.0),
+                                "close": safe_float(row.get("close"), 0.0),
+                                "avg_price": safe_float(row.get("avgPrice"), 0.0),
+                                "tot_buy_qty": safe_float(row.get("totBuyQuan"), 0.0),
+                                "tot_sell_qty": safe_float(row.get("totSellQuan"), 0.0),
+                                "bid": extract_top_depth(row, "buy"),
+                                "ask": extract_top_depth(row, "sell"),
+                            }
+                        break
+                    else:
+                        print(f"[{SESSION}] Quote fetch non-OK ({exch}, try {attempt}/{retries}): {str(res)[:200]}")
+                except Exception as e:
+                    print(f"[{SESSION}] Quote fetch error ({exch}, try {attempt}/{retries}): {e}")
+                if attempt < retries:
+                    time.sleep(1.5)
             time.sleep(1.1)
     return result
 
 def pick_all_in_range(api, spot_token, chain):
-    spot_q = fetch_quotes(api, {"NSE": [spot_token]})
-    if spot_token not in spot_q or spot_q[spot_token]["ltp"] <= 0:
+    spot_res = fetch_quotes(api, {"NSE": [spot_token]})
+    if spot_token not in spot_res or spot_res[spot_token]["ltp"] <= 0:
         return None
-    spot_ltp = spot_q[spot_token]["ltp"]
+    spot_q = spot_res[spot_token]
+    spot_ltp = spot_q["ltp"]
     atm = round(spot_ltp / 50.0) * 50.0
 
     # 21 CE + 21 PE = 42 strikes -> single FULL quote batch (<=45)
@@ -218,6 +291,16 @@ def pick_all_in_range(api, spot_token, chain):
     ]
     basket = ce_candidates + pe_candidates
     quotes = fetch_quotes(api, {"NFO": [x["token"] for x in basket]})
+
+    # Basket PCR across the fetched CE/PE option chain (zero extra API calls)
+    ce_oi = sum(quotes[x["token"]]["oi"] for x in ce_candidates if x["token"] in quotes)
+    pe_oi = sum(quotes[x["token"]]["oi"] for x in pe_candidates if x["token"] in quotes)
+    ce_vol = sum(quotes[x["token"]]["vol"] for x in ce_candidates if x["token"] in quotes)
+    pe_vol = sum(quotes[x["token"]]["vol"] for x in pe_candidates if x["token"] in quotes)
+    pcr_info = {
+        "oi": round(pe_oi / ce_oi, 3) if ce_oi > 0 else "",
+        "vol": round(pe_vol / ce_vol, 3) if ce_vol > 0 else "",
+    }
 
     atm_ce = next((x for x in ce_candidates if x["strike"] == atm), None)
     atm_pe = next((x for x in pe_candidates if x["strike"] == atm), None)
@@ -241,14 +324,15 @@ def pick_all_in_range(api, spot_token, chain):
 
     ce_list.sort(key=lambda t: t[0])
     pe_list.sort(key=lambda t: t[0])
-    return spot_ltp, ce_list, pe_list, atm_info
+    return spot_q, ce_list, pe_list, atm_info, pcr_info
 
 def find_closest_opp(ltp, opp_list):
     if not opp_list:
         return None
     return min(opp_list, key=lambda t: abs(t[0] - ltp))
 
-def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple, atm_info):
+def make_trade(entry_dt, expiry_date, expiry_type, spot_q, side_tuple, opp_tuple, atm_info, pcr_info, prev_5m, prev_15m):
+    spot_ltp = spot_q["ltp"]
     ltp, meta, q = side_tuple
     if opp_tuple is not None:
         opp_ltp, opp_meta, _ = opp_tuple
@@ -258,7 +342,8 @@ def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple, atm_info)
         opp_ltp, opp_symbol, opp_token = 0.0, "", ""
 
     atm_info = atm_info or {}
-    atm_entry_sum = float(atm_info.get("entry_sum", 0.0))
+    atm_entry_sum = safe_float(atm_info.get("entry_sum"), 0.0)
+    pcr_info = pcr_info or {}
 
     return {
         "date": entry_dt.strftime("%Y-%m-%d"),
@@ -268,6 +353,7 @@ def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple, atm_info)
         "entry_time": entry_dt.strftime("%H:%M:%S"),
         "dte": (expiry_date - entry_dt.date()).days,
         "expiry": meta["expiry_str"],
+        "expiry_type": expiry_type,
         "side": meta["side"],
         "symbol": meta["symbol"],
         "token": meta["token"],
@@ -275,7 +361,25 @@ def make_trade(entry_dt, expiry_date, spot_ltp, side_tuple, opp_tuple, atm_info)
         "moneyness": get_moneyness(meta["side"], meta["strike"], spot_ltp),
         "bucket": get_premium_bucket(ltp),
         "entry_spot": spot_ltp,
+        "spot_open": spot_q["open"],
+        "spot_high": spot_q["high"],
+        "spot_low": spot_q["low"],
+        "spot_close": spot_q["close"],
         "entry_ltp": ltp,
+        "opt_open": q["open"],
+        "opt_high": q["high"],
+        "opt_low": q["low"],
+        "opt_avg_price": q["avg_price"],
+        "entry_bid": q["bid"],
+        "entry_ask": q["ask"],
+        "entry_tot_buy_qty": q["tot_buy_qty"],
+        "entry_tot_sell_qty": q["tot_sell_qty"],
+        "last_bid": q["bid"],
+        "last_ask": q["ask"],
+        "prev_5m_pts": prev_5m,
+        "prev_15m_pts": prev_15m,
+        "pcr_oi": pcr_info.get("oi", ""),
+        "pcr_vol": pcr_info.get("vol", ""),
         "opp_symbol": opp_symbol,
         "opp_token": opp_token,
         "opp_entry_ltp": opp_ltp,
@@ -334,6 +438,8 @@ def update_trade(tr, cur_dt, spot_ltp, leg_q, opp_q, atm_ce_q=None, atm_pe_q=Non
     tr["last_ltp"] = cur_ltp
     tr["last_oi"] = leg_q["oi"]
     tr["last_vol"] = leg_q["vol"]
+    tr["last_bid"] = leg_q["bid"]
+    tr["last_ask"] = leg_q["ask"]
     tr["last_spot"] = spot_ltp
     if opp_q and opp_q["ltp"] > 0:
         tr["last_opp_ltp"] = opp_q["ltp"]
@@ -421,6 +527,7 @@ def finalize_row(tr, end_reason):
     r10 = tr["r10_20"] or ("HOLD_EXIT", HOLD_MINUTES, end_ltp)
     r5 = tr["r5_15"] or ("HOLD_EXIT", HOLD_MINUTES, end_ltp)
 
+    charges_10 = calc_trade_charges(tr["entry_ltp"], r10[2])
     gross_10 = round((r10[2] - tr["entry_ltp"]) * LOT_SIZE, 2)
     net_10 = round(gross_10 - estimate_roundtrip_cost(tr["entry_ltp"], r10[2]), 2)
     gross_5 = round((r5[2] - tr["entry_ltp"]) * LOT_SIZE, 2)
@@ -444,6 +551,7 @@ def finalize_row(tr, end_reason):
 
     if tr["hit_20"] and tr["trig_20_ltp"]:
         trig_20_out = round(tr["trig_20_ltp"], 2)
+        trig_20_chg = round(pct_change(tr["trig_20_ltp"], tr["entry_ltp"]), 2)
         p20_mfe = round(pct_change(tr["post20_max_ltp"], tr["trig_20_ltp"]), 2)
         p20_mae = round(pct_change(tr["post20_min_ltp"], tr["trig_20_ltp"]), 2)
         p20_mfe_min = round(tr["post20_mfe_min"], 2)
@@ -451,8 +559,8 @@ def finalize_row(tr, end_reason):
         p20_end = round(pct_change(end_ltp, tr["trig_20_ltp"]), 2)
         p20_first = tr["post20_first_move"] or "NONE"
     else:
-        trig_20_out, p20_mfe, p20_mae, p20_mfe_min, p20_mae_min, p20_end, p20_first = (
-            "", "", "", "", "", "", ""
+        trig_20_out, trig_20_chg, p20_mfe, p20_mae, p20_mfe_min, p20_mae_min, p20_end, p20_first = (
+            "", "", "", "", "", "", "", ""
         )
 
     if tr["atm_entry_sum"] > 0 and tr["atm_last_sum"] > 0:
@@ -461,6 +569,9 @@ def finalize_row(tr, end_reason):
         atm_chg_out = round(pct_change(tr["atm_last_sum"], tr["atm_entry_sum"]), 2)
     else:
         atm_entry_out, atm_end_out, atm_chg_out = "", "", ""
+
+    spot_open_chg = round(pct_change(tr["entry_spot"], tr["spot_open"]), 2) if tr["spot_open"] > 0 else ""
+    opt_vwap_chg = round(pct_change(tr["entry_ltp"], tr["opt_avg_price"]), 2) if tr["opt_avg_price"] > 0 else ""
 
     return {
         "Date": tr["date"],
@@ -523,6 +634,29 @@ def finalize_row(tr, end_reason):
         "ATM_Straddle_Chg_Pct": atm_chg_out,
         "Poll_Count": tr["poll_count"],
         "Max_Poll_Gap_Sec": round(tr["max_poll_gap_sec"], 1),
+        "Expiry_Type": tr["expiry_type"],
+        "Spot_Day_Open": fmt_pos(tr["spot_open"]),
+        "Spot_Day_High": fmt_pos(tr["spot_high"]),
+        "Spot_Day_Low": fmt_pos(tr["spot_low"]),
+        "Spot_Prev_Close": fmt_pos(tr["spot_close"]),
+        "Spot_Chg_From_Open_Pct": spot_open_chg,
+        "Opt_Day_Open": fmt_pos(tr["opt_open"]),
+        "Opt_Day_High": fmt_pos(tr["opt_high"]),
+        "Opt_Day_Low": fmt_pos(tr["opt_low"]),
+        "Opt_Avg_Price": fmt_pos(tr["opt_avg_price"]),
+        "Opt_Vs_VWAP_Pct": opt_vwap_chg,
+        "Entry_Best_Bid": fmt_pos(tr["entry_bid"]),
+        "Entry_Best_Ask": fmt_pos(tr["entry_ask"]),
+        "Entry_Spread_Pct": calc_spread_pct(tr["entry_bid"], tr["entry_ask"], tr["entry_ltp"]),
+        "Entry_Tot_Buy_Qty": int(tr["entry_tot_buy_qty"]) if tr["entry_tot_buy_qty"] > 0 else "",
+        "Entry_Tot_Sell_Qty": int(tr["entry_tot_sell_qty"]) if tr["entry_tot_sell_qty"] > 0 else "",
+        "Exit_Spread_Pct": calc_spread_pct(tr["last_bid"], tr["last_ask"], end_ltp),
+        "Spot_Move_Prev_5m_Pts": tr["prev_5m_pts"],
+        "Spot_Move_Prev_15m_Pts": tr["prev_15m_pts"],
+        "Basket_PCR_OI": tr["pcr_oi"],
+        "Basket_PCR_Vol": tr["pcr_vol"],
+        "Trig_20_Chg_Pct": trig_20_chg,
+        "Rule_10_20_Est_Charges": charges_10,
     }
 
 def append_rows_csv(rows):
@@ -550,19 +684,28 @@ def main():
         print(f"[{SESSION}] Weekend ({start_now.strftime('%a')}). Exiting.")
         return
 
+    today_str = start_now.strftime("%Y-%m-%d")
+    if today_str in MARKET_HOLIDAYS:
+        print(f"[{SESSION}] Market holiday ({today_str}). Exiting.")
+        return
+
     today_date = start_now.date()
     force_exit_dt = hm_to_dt(today_date, FORCE_EXIT_HM)
     entry_slots = build_entry_slots(today_date)
     slot_idx = 0
 
     api = login_angel()
-    spot_token, nearest_exp, chain = load_nifty_master(today_date)
+    spot_token, nearest_exp, expiry_type, chain = load_nifty_master(today_date)
 
     active = []
+    spot_history = []  # list of spot_ltp at each slot
     completed_count = 0
     last_spot = 0.0
 
-    print(f"[{SESSION}] Started V2 (60 cols, Rs {int(MIN_PREMIUM)}-{int(MAX_PREMIUM)}). Slots: {len(entry_slots)} | Force exit: {force_exit_dt.strftime('%H:%M')}")
+    print(
+        f"[{SESSION}] Started V3 ({len(CSV_HEADERS)} cols, Rs {int(MIN_PREMIUM)}-{int(MAX_PREMIUM)}, "
+        f"{expiry_type}). Slots: {len(entry_slots)} | Force exit: {force_exit_dt.strftime('%H:%M')}"
+    )
 
     while True:
         cur = now_ist()
@@ -571,28 +714,37 @@ def main():
 
         # Skip stale slots (>2 min late)
         while slot_idx < len(entry_slots) and cur > entry_slots[slot_idx] + timedelta(minutes=2):
+            spot_history.append(None)
             slot_idx += 1
 
         # Open ALL CE & PE premiums between Rs 20 and Rs 200 every 5 minutes
         if slot_idx < len(entry_slots) and cur >= entry_slots[slot_idx]:
             picked = pick_all_in_range(api, spot_token, chain)
             if picked:
-                spot_ltp, ce_list, pe_list, atm_info = picked
+                spot_q, ce_list, pe_list, atm_info, pcr_info = picked
+                spot_ltp = spot_q["ltp"]
                 last_spot = spot_ltp
+
+                prev_5m = round(spot_ltp - spot_history[-1], 2) if (len(spot_history) >= 1 and spot_history[-1] is not None) else ""
+                prev_15m = round(spot_ltp - spot_history[-3], 2) if (len(spot_history) >= 3 and spot_history[-3] is not None) else ""
+                spot_history.append(spot_ltp)
+
                 added = 0
                 for ce_t in ce_list:
                     opp = find_closest_opp(ce_t[0], pe_list)
-                    active.append(make_trade(cur, nearest_exp, spot_ltp, ce_t, opp, atm_info))
+                    active.append(make_trade(cur, nearest_exp, expiry_type, spot_q, ce_t, opp, atm_info, pcr_info, prev_5m, prev_15m))
                     added += 1
                 for pe_t in pe_list:
                     opp = find_closest_opp(pe_t[0], ce_list)
-                    active.append(make_trade(cur, nearest_exp, spot_ltp, pe_t, opp, atm_info))
+                    active.append(make_trade(cur, nearest_exp, expiry_type, spot_q, pe_t, opp, atm_info, pcr_info, prev_5m, prev_15m))
                     added += 1
                 print(
                     f"[{SESSION}] {cur.strftime('%H:%M:%S')} SLOT | Spot {spot_ltp:.1f} | "
-                    f"CE: {len(ce_list)} | PE: {len(pe_list)} | Added: {added} | Active: {len(active)}"
+                    f"PCR(OI): {pcr_info['oi']} | CE: {len(ce_list)} | PE: {len(pe_list)} | "
+                    f"Added: {added} | Active: {len(active)}"
                 )
             else:
+                spot_history.append(None)
                 print(f"[{SESSION}] {cur.strftime('%H:%M:%S')} Skipped slot (spot quote unavailable)")
             slot_idx += 1
 
